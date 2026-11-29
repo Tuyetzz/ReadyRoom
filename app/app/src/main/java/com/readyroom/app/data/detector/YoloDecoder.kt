@@ -27,6 +27,15 @@ object YoloDecoder {
     const val IOU_THRESHOLD = 0.7f
 
     /**
+     * Hard cap on detections returned.
+     *
+     * A room holds a few dozen objects at most. The cap turns any future decode
+     * or model fault into a visibly wrong-but-bounded result instead of
+     * thousands of boxes that stall the UI.
+     */
+    const val MAX_DETECTIONS = 50
+
+    /**
      * Builds the letterbox transform for a source frame.
      *
      * The frame is scaled to fit inside [INPUT_SIZE] preserving aspect ratio,
@@ -71,12 +80,15 @@ object YoloDecoder {
             var bestScore = 0f
             for (c in 4 until output.size) {
                 val score = output[c][i]
+                // NaN fails every comparison, so a corrupted row is skipped
+                // rather than selected.
                 if (score > bestScore) {
                     bestScore = score
                     bestClass = c - 4
                 }
             }
             if (bestClass < 0 || bestScore < confidenceThreshold) continue
+            if (bestScore > 1f) continue
 
             // cx, cy, w, h are normalised 0..1 against the 640 input.
             val cx = output[0][i] * INPUT_SIZE
@@ -84,10 +96,24 @@ object YoloDecoder {
             val w = output[2][i] * INPUT_SIZE
             val h = output[3][i] * INPUT_SIZE
 
+            // A box with no area has IoU 0 against everything, so NMS would
+            // never suppress it — hundreds could survive and then be clipped
+            // invisibly. Reject them at the source.
+            if (w <= 0f || h <= 0f) continue
+
             val left = transform.toSourceX(cx - w / 2f)
             val top = transform.toSourceY(cy - h / 2f)
             val right = transform.toSourceX(cx + w / 2f)
             val bottom = transform.toSourceY(cy + h / 2f)
+
+            // isFinite, not isNaN: an infinite coordinate is not NaN, and
+            // Inf - Inf yields NaN inside IoU, which makes the comparison
+            // false — so such a box would never be suppressed by NMS.
+            if (!left.isFinite() || !top.isFinite() ||
+                !right.isFinite() || !bottom.isFinite()
+            ) {
+                continue
+            }
 
             candidates += Detection(
                 classId = bestClass,
@@ -100,7 +126,7 @@ object YoloDecoder {
             )
         }
 
-        return nonMaxSuppression(candidates, iouThreshold)
+        return nonMaxSuppression(candidates, iouThreshold).take(MAX_DETECTIONS)
     }
 
     /**

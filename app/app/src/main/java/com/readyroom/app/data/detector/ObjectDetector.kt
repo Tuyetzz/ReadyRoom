@@ -21,6 +21,12 @@ import kotlin.math.roundToInt
  * NHWC order here would compile, run, and quietly produce nonsense detections.
  *
  * Inference is synchronous and must be called off the main thread.
+ *
+ * **Not thread-safe.** The interpreter and every buffer here are shared, and
+ * `Interpreter.run` cannot be called concurrently. [detect] is synchronised so
+ * a caller cannot corrupt an inference in flight; callers should still funnel
+ * work onto one background thread rather than relying on the lock, since
+ * contending on it stalls whichever thread loses.
  */
 class ObjectDetector private constructor(
     private val interpreter: Interpreter,
@@ -42,8 +48,13 @@ class ObjectDetector private constructor(
     /**
      * Detects objects in [bitmap].
      *
+     * Synchronised: two concurrent calls would interleave writes into
+     * [inputBuffer] and tear each other's [outputBuffer] reads, producing
+     * saturated confidences and hundreds of spurious boxes.
+     *
      * @return detections in [bitmap]'s pixel space, already NMS-filtered.
      */
+    @Synchronized
     fun detect(bitmap: Bitmap): List<Detection> {
         val transform = YoloDecoder.letterboxFor(bitmap.width, bitmap.height)
 

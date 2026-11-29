@@ -19,6 +19,7 @@ import com.readyroom.app.data.detector.ObjectDetector
 import com.readyroom.app.domain.model.CapturedScan
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 /**
  * Owns the camera and the detection pipeline.
@@ -135,6 +136,11 @@ class CameraController(
      * not show. That is one extra inference per capture, which is fine at
      * button-press frequency.
      *
+     * Inference is posted to [analysisExecutor], the same single thread the
+     * preview analyzer uses. Running it on the main thread instead would let
+     * two threads drive one detector at once: the shared input and output
+     * buffers would interleave, and `Interpreter.run` would return garbage.
+     *
      * @param onCaptured receives the bitmap and its detections, on the main
      *   thread. The caller owns the bitmap and must recycle it.
      */
@@ -145,19 +151,47 @@ class CameraController(
             return
         }
 
+        val executor = analysisExecutor
+        if (executor == null) {
+            onError("Camera is not ready yet.")
+            return
+        }
+
         capture.takePicture(
             ContextCompat.getMainExecutor(context),
             object : ImageCapture.OnImageCapturedCallback() {
                 override fun onCaptureSuccess(image: ImageProxy) {
-                    try {
-                        val bitmap = image.toBitmap()
-                        val detections = detector.detect(bitmap)
-                        onCaptured(CapturedScan(bitmap, detections))
+                    // Copy out before handing off: the proxy is closed as soon
+                    // as this callback returns.
+                    val bitmap = try {
+                        image.toBitmap()
                     } catch (e: Exception) {
-                        Log.e(TAG, "capture analysis failed", e)
-                        onError("Could not analyse the photo.")
-                    } finally {
+                        Log.e(TAG, "capture decode failed", e)
+                        onError("Could not read the photo.")
                         image.close()
+                        return
+                    }
+                    image.close()
+
+                    // Inference on the analysis thread, result back on main.
+                    try {
+                        executor.execute {
+                            val result = runCatching { detector.detect(bitmap) }
+                            ContextCompat.getMainExecutor(context).execute {
+                                result.fold(
+                                    onSuccess = { onCaptured(CapturedScan(bitmap, it)) },
+                                    onFailure = {
+                                        Log.e(TAG, "capture analysis failed", it)
+                                        bitmap.recycle()
+                                        onError("Could not analyse the photo.")
+                                    },
+                                )
+                            }
+                        }
+                    } catch (e: RejectedExecutionException) {
+                        // The screen was disposed between tap and capture.
+                        Log.w(TAG, "capture finished after teardown", e)
+                        bitmap.recycle()
                     }
                 }
 

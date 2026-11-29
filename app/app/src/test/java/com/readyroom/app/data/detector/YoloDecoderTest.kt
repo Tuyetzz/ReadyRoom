@@ -208,4 +208,103 @@ class YoloDecoderTest {
 
         assertTrue(YoloDecoder.decode(empty, labels, transform).isEmpty())
     }
+
+    /* ---------------------------------------------------- hardening */
+
+    @Test
+    fun `drops boxes with zero width or height`() {
+        // Regression: zero-area boxes have IoU 0 against everything, so NMS
+        // never suppresses them. Hundreds could survive, all invisible.
+        val transform = YoloDecoder.letterboxFor(640, 640)
+        val output = Array(17) { FloatArray(3) }
+        output[0][0] = 0.5f; output[1][0] = 0.5f
+        output[2][0] = 0.0f; output[3][0] = 0.2f   // zero width
+        output[4 + 9][0] = 0.9f
+        output[0][1] = 0.5f; output[1][1] = 0.5f
+        output[2][1] = 0.2f; output[3][1] = 0.0f   // zero height
+        output[4 + 9][1] = 0.9f
+
+        assertTrue(YoloDecoder.decode(output, labels, transform).isEmpty())
+    }
+
+    @Test
+    fun `drops boxes whose coordinates are not finite`() {
+        val transform = YoloDecoder.letterboxFor(640, 640)
+        val output = Array(17) { FloatArray(2) }
+        output[0][0] = Float.NaN; output[1][0] = 0.5f
+        output[2][0] = 0.2f; output[3][0] = 0.2f
+        output[4 + 9][0] = 0.9f
+        output[0][1] = Float.POSITIVE_INFINITY; output[1][1] = 0.5f
+        output[2][1] = 0.2f; output[3][1] = 0.2f
+        output[4 + 9][1] = 0.9f
+
+        assertTrue(YoloDecoder.decode(output, labels, transform).isEmpty())
+    }
+
+    @Test
+    fun `torn scores above one are rejected`() {
+        // A corrupted buffer can produce scores outside 0..1. A sigmoid output
+        // cannot exceed 1, so anything above it is garbage, not confidence.
+        val transform = YoloDecoder.letterboxFor(640, 640)
+        val output = Array(17) { FloatArray(1) }
+        output[0][0] = 0.5f; output[1][0] = 0.5f
+        output[2][0] = 0.2f; output[3][0] = 0.2f
+        output[4 + 9][0] = 1.4f
+
+        assertTrue(YoloDecoder.decode(output, labels, transform).isEmpty())
+    }
+
+    @Test
+    fun `never returns more than the detection cap`() {
+        // Even if the model emits thousands of distinct confident boxes, the
+        // decoder bounds the result.
+        val transform = YoloDecoder.letterboxFor(640, 640)
+        val n = 400
+        val output = Array(17) { FloatArray(n) }
+        for (i in 0 until n) {
+            // Spread boxes so NMS sees them as distinct.
+            output[0][i] = (i % 20) / 20f + 0.01f
+            output[1][i] = (i / 20) / 20f + 0.01f
+            output[2][i] = 0.001f
+            output[3][i] = 0.001f
+            output[4 + (i % 13)][i] = 0.5f + (i % 10) / 100f
+        }
+
+        val detections = YoloDecoder.decode(output, labels, transform)
+
+        assertTrue(
+            "expected at most ${YoloDecoder.MAX_DETECTIONS}, got ${detections.size}",
+            detections.size <= YoloDecoder.MAX_DETECTIONS,
+        )
+    }
+
+    @Test
+    fun `a realistic frame yields a handful of detections`() {
+        // Mirrors the verified Colab output: 23 candidates above 0.3 with
+        // varied confidences for 3 real objects. Should collapse to ~3.
+        val transform = YoloDecoder.letterboxFor(640, 640)
+        val output = Array(17) { FloatArray(23) }
+
+        fun put(i: Int, cx: Float, cy: Float, w: Float, h: Float, cls: Int, score: Float) {
+            output[0][i] = cx; output[1][i] = cy
+            output[2][i] = w; output[3][i] = h
+            output[4 + cls][i] = score
+        }
+        // Three clusters: sofa, sofa, table — a few anchors each.
+        put(0, 0.30f, 0.60f, 0.25f, 0.30f, 11, 0.62f)
+        put(1, 0.31f, 0.61f, 0.26f, 0.31f, 11, 0.55f)
+        put(2, 0.29f, 0.59f, 0.24f, 0.29f, 11, 0.41f)
+        put(3, 0.72f, 0.62f, 0.22f, 0.28f, 11, 0.54f)
+        put(4, 0.73f, 0.63f, 0.23f, 0.29f, 11, 0.47f)
+        put(5, 0.50f, 0.65f, 0.30f, 0.20f, 9, 0.81f)
+        put(6, 0.51f, 0.66f, 0.31f, 0.21f, 9, 0.66f)
+        put(7, 0.49f, 0.64f, 0.29f, 0.19f, 9, 0.44f)
+
+        val detections = YoloDecoder.decode(output, labels, transform)
+
+        assertEquals("should collapse to one box per object", 3, detections.size)
+        assertEquals("table", detections.first().className)
+        assertEquals(0.81f, detections.first().confidence, 1e-3f)
+        assertEquals(2, detections.count { it.className == "sofa" })
+    }
 }
